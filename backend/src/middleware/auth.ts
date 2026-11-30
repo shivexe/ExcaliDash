@@ -1,5 +1,4 @@
 import { Request, Response, NextFunction } from "express";
-import { timingSafeEqual } from "crypto";
 import jwt from "jsonwebtoken";
 import { config } from "../config";
 import { PrismaClient } from "../generated/client";
@@ -67,13 +66,6 @@ const isJwtPayload = (decoded: unknown): decoded is JwtPayload => {
     oidcGroupsOk
   );
 };
-// constant-time so the token cannot be guessed byte by byte
-const tokensMatch = (presented: string, expected: string): boolean => {
-  const a = Buffer.from(presented);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-};
-
 const extractToken = (
   req: Request,
 ): { token: string; source: "bearer" | "cookie" } | null => {
@@ -266,33 +258,6 @@ export const createAuthMiddleware = ({
     next: NextFunction,
   ): Promise<void> => {
     try {
-      // MCP service API token: a static bearer token (env MCP_API_TOKEN) that
-      // bypasses JWT auth and acts as the admin user. Used by the Excalidraw MCP
-      // server so AI-generated drawings land in the admin's gallery.
-      const apiToken = process.env.MCP_API_TOKEN;
-      const presented = extractToken(req);
-      if (
-        apiToken &&
-        presented?.source === "bearer" &&
-        tokensMatch(presented.token, apiToken)
-      ) {
-        const adminUser =
-          (await prisma.user.findFirst({
-            where: { isActive: true, role: "ADMIN" },
-          })) ?? (await prisma.user.findFirst({ where: { isActive: true } }));
-        if (adminUser) {
-          req.user = {
-            id: adminUser.id,
-            username: adminUser.username,
-            email: adminUser.email,
-            name: adminUser.name,
-            role: adminUser.role,
-            mustResetPassword: adminUser.mustResetPassword,
-          };
-          return next();
-        }
-      }
-
       const authEnabled = await authModeService.getAuthEnabled();
       if (!authEnabled) {
         const user = await authModeService.getBootstrapActingUser();
