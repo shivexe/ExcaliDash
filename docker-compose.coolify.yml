@@ -14,7 +14,6 @@ services:
       ENFORCE_HTTPS_REDIRECT: "false"
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in Coolify}
       CSRF_SECRET: ${CSRF_SECRET:?Set CSRF_SECRET in Coolify}
-      MCP_API_TOKEN: ${MCP_API_TOKEN:?Set MCP_API_TOKEN in Coolify}
       UPDATE_CHECK_OUTBOUND: "false"
       ENABLE_AUDIT_LOGGING: "true"
     volumes:
