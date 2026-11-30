@@ -262,7 +262,8 @@ export const createAuthMiddleware = ({
       // bypasses JWT auth and acts as the admin user. Used by the Excalidraw MCP
       // server so AI-generated drawings land in the admin's gallery.
       const apiToken = process.env.MCP_API_TOKEN;
-      if (apiToken && extractToken(req) === apiToken) {
+      const presented = extractToken(req);
+      if (apiToken && presented?.source === "bearer" && presented.token === apiToken) {
         const adminUser =
           (await prisma.user.findFirst({ where: { isActive: true, role: "ADMIN" } })) ??
           (await prisma.user.findFirst({ where: { isActive: true } }));
