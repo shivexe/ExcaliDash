@@ -22,6 +22,8 @@ import { UserAvatar as ProfileAvatar } from "../../components/UserAvatar";
 import type { UserIdentity } from "../../utils/identity";
 import { UIOptions, validateEmbeddableUrl } from "./shared";
 import type { Peer } from "./useEditorCollaboration";
+import { ToolbarIconButton } from "./icons/ToolbarIconButton";
+import "./icons/leftToolbar.css";
 
 type EditorViewProps = {
   id?: string;
@@ -65,6 +67,7 @@ type EditorViewProps = {
   onRenameStart: () => void;
   onRenameSubmit: () => void;
   onSetExcalidrawAPI: (api: any) => void;
+  excalidrawAPIRef: React.MutableRefObject<any>;
   onSetLangCode: (langCode: string) => void;
   gridStep: number;
   onSetGridStep: (gridStep: number) => void;
@@ -166,6 +169,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
   onRenameStart,
   onRenameSubmit,
   onSetExcalidrawAPI,
+  excalidrawAPIRef,
   onSetLangCode,
   gridStep,
   onSetGridStep,
@@ -319,7 +323,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     ) : null}
     <div
       ref={editorContainerRef}
-      className="relative w-full flex-1"
+      className="editor-left-toolbar relative w-full flex-1"
       onDropCapture={(event) => {
         if (isHistoryOpen) {
           event.preventDefault();
@@ -328,10 +332,13 @@ export const EditorView: React.FC<EditorViewProps> = ({
         }
         onCanvasDropCapture(event);
       }}
-      style={{
-        height: isHeaderVisible ? "calc(100vh - 4rem)" : "100vh",
-        marginTop: isHeaderVisible ? "4rem" : "0",
-      }}
+      style={
+        {
+          height: isHeaderVisible ? "calc(100vh - 4rem)" : "100vh",
+          marginTop: isHeaderVisible ? "4rem" : "0",
+          "--editor-top-offset": isHeaderVisible ? "4rem" : "0px",
+        } as React.CSSProperties
+      }
     >
       {loadError ? (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-white dark:bg-neutral-950 px-6">
@@ -385,6 +392,12 @@ export const EditorView: React.FC<EditorViewProps> = ({
           </span>
         </div>
       )}
+      {initialData && !loadError && canEdit && !isHistoryOpen ? (
+        <ToolbarIconButton
+          containerRef={editorContainerRef}
+          excalidrawAPIRef={excalidrawAPIRef}
+        />
+      ) : null}
       {historyPreview ? (
         <HistoryPreviewCanvas
           snapshot={historyPreview}

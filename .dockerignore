@@ -35,3 +35,4 @@ local
 oidc
 scripts
 docker-compose*.yml
+frontend/public/icons

@@ -410,6 +410,7 @@ const ExcalidrawEditor: React.FC = () => {
         onRenameStart={handleRenameStart}
         onRenameSubmit={handleRenameSubmit}
         onSetExcalidrawAPI={setExcalidrawAPI}
+        excalidrawAPIRef={excalidrawAPI}
         onSetLangCode={setLangCode}
         gridStep={gridStep}
         onSetGridStep={setGridStep}

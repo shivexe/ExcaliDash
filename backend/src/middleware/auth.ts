@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from "express";
+import { timingSafeEqual } from "crypto";
 import jwt from "jsonwebtoken";
 import { config } from "../config";
 import { PrismaClient } from "../generated/client";
@@ -66,6 +67,13 @@ const isJwtPayload = (decoded: unknown): decoded is JwtPayload => {
     oidcGroupsOk
   );
 };
+// constant-time so the token cannot be guessed byte by byte
+const tokensMatch = (presented: string, expected: string): boolean => {
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+
 const extractToken = (
   req: Request,
 ): { token: string; source: "bearer" | "cookie" } | null => {
@@ -263,10 +271,15 @@ export const createAuthMiddleware = ({
       // server so AI-generated drawings land in the admin's gallery.
       const apiToken = process.env.MCP_API_TOKEN;
       const presented = extractToken(req);
-      if (apiToken && presented?.source === "bearer" && presented.token === apiToken) {
+      if (
+        apiToken &&
+        presented?.source === "bearer" &&
+        tokensMatch(presented.token, apiToken)
+      ) {
         const adminUser =
-          (await prisma.user.findFirst({ where: { isActive: true, role: "ADMIN" } })) ??
-          (await prisma.user.findFirst({ where: { isActive: true } }));
+          (await prisma.user.findFirst({
+            where: { isActive: true, role: "ADMIN" },
+          })) ?? (await prisma.user.findFirst({ where: { isActive: true } }));
         if (adminUser) {
           req.user = {
             id: adminUser.id,
