@@ -126,3 +126,7 @@
   background-color: var(--color-primary-light);
   color: var(--color-primary);
 }
+
+.editor-left-toolbar .excalidraw .excalidash-icon-slot {
+  display: contents;
+}
