@@ -1,3 +1,9 @@
+import {
+  readImageCompressionEnabled,
+  readImageCompressionThresholdMb,
+} from "./imageCompressionSettings";
+import { blobToDataUrl } from "./dataUrls";
+
 export type ExcalidrawFileRecord = {
   id?: string;
   dataURL?: string;
@@ -14,7 +20,6 @@ export type CompressionResult = {
   changed: boolean;
 };
 
-const DEFAULT_MIN_DATA_URL_LENGTH = 350_000;
 const DEFAULT_MAX_DIMENSION = 2800;
 const DEFAULT_MIN_IMPROVEMENT_RATIO = 0.9;
 
@@ -33,15 +38,27 @@ const canCompressMimeType = (mimeType: string): boolean =>
   mimeType.startsWith(COMPRESSIBLE_MIME_PREFIX) &&
   !NON_COMPRESSIBLE_MIME_TYPES.has(mimeType);
 
-const loadImageFromDataUrl = (dataURL: string): Promise<HTMLImageElement> =>
-  new Promise((resolve, reject) => {
-    const image = new Image();
+const loadImageFromDataUrl = async (
+  dataURL: string,
+): Promise<HTMLImageElement> => {
+  const image = new Image();
+  if (typeof image.decode === "function") {
+    image.src = dataURL;
+    await image.decode();
+    return image;
+  }
+  return new Promise((resolve, reject) => {
     image.onload = () => resolve(image);
     image.onerror = () => reject(new Error("Failed to decode image data"));
     image.src = dataURL;
   });
+};
 
-const clampDimension = (width: number, height: number, maxDimension: number) => {
+const clampDimension = (
+  width: number,
+  height: number,
+  maxDimension: number,
+) => {
   const safeWidth = Math.max(1, Math.round(width));
   const safeHeight = Math.max(1, Math.round(height));
   const largest = Math.max(safeWidth, safeHeight);
@@ -59,7 +76,7 @@ const clampDimension = (width: number, height: number, maxDimension: number) => 
 const drawToCanvas = (
   image: HTMLImageElement,
   width: number,
-  height: number
+  height: number,
 ): HTMLCanvasElement => {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -79,59 +96,37 @@ const getTargetMimeType = (originalMimeType: string): string => {
   return "image/webp";
 };
 
-const COMPRESSION_ENABLED_KEY = "excalidash-image-compression";
-
-const isCompressionEnabled = (): boolean => {
-  if (typeof window === "undefined") return true;
-  const raw = window.localStorage?.getItem?.(COMPRESSION_ENABLED_KEY);
-  return raw !== "false";
+const estimateDataUrlBytes = (dataURL: string): number => {
+  const separator = dataURL.indexOf(",");
+  if (separator < 0) return dataURL.length;
+  const length = dataURL.length - separator - 1;
+  if (!dataURL.startsWith(";base64,", separator - 7)) return length;
+  const padding = dataURL.endsWith("==") ? 2 : dataURL.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((length * 3) / 4) - padding);
 };
+
+const encodeImage = (
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality: number,
+): Promise<Blob | null> =>
+  new Promise((resolve) => canvas.toBlob(resolve, mimeType, quality));
 
 const maybeCompressDataUrl = async (
   inputDataURL: string,
   sourceMimeType: string,
-  options?: {
-    minDataUrlLength?: number;
-    maxDimension?: number;
-    minImprovementRatio?: number;
-  }
+  minBytes: number,
 ): Promise<CompressionResult> => {
-  if (!isCompressionEnabled()) {
-    return {
-      dataURL: inputDataURL,
-      mimeType: sourceMimeType,
-      width: 0,
-      height: 0,
-      changed: false,
-    };
-  }
-
-  const minDataUrlLength = options?.minDataUrlLength ?? DEFAULT_MIN_DATA_URL_LENGTH;
-  const maxDimension = options?.maxDimension ?? DEFAULT_MAX_DIMENSION;
-  const minImprovementRatio = options?.minImprovementRatio ?? DEFAULT_MIN_IMPROVEMENT_RATIO;
-
-  if (!isDataImageUrl(inputDataURL)) {
-    return {
-      dataURL: inputDataURL,
-      mimeType: sourceMimeType,
-      width: 0,
-      height: 0,
-      changed: false,
-    };
-  }
-
-  const effectiveMimeType = (sourceMimeType || getMimeTypeFromDataUrl(inputDataURL) || "").toLowerCase();
-  if (!canCompressMimeType(effectiveMimeType)) {
-    return {
-      dataURL: inputDataURL,
-      mimeType: effectiveMimeType || sourceMimeType,
-      width: 0,
-      height: 0,
-      changed: false,
-    };
-  }
-
-  if (inputDataURL.length < minDataUrlLength) {
+  const effectiveMimeType = (
+    sourceMimeType ||
+    getMimeTypeFromDataUrl(inputDataURL) ||
+    ""
+  ).toLowerCase();
+  if (
+    !isDataImageUrl(inputDataURL) ||
+    !canCompressMimeType(effectiveMimeType) ||
+    estimateDataUrlBytes(inputDataURL) < minBytes
+  ) {
     return {
       dataURL: inputDataURL,
       mimeType: effectiveMimeType,
@@ -144,90 +139,146 @@ const maybeCompressDataUrl = async (
   const image = await loadImageFromDataUrl(inputDataURL);
   const baseWidth = image.naturalWidth || image.width || 1;
   const baseHeight = image.naturalHeight || image.height || 1;
-  const { width, height } = clampDimension(baseWidth, baseHeight, maxDimension);
+  const { width, height } = clampDimension(
+    baseWidth,
+    baseHeight,
+    DEFAULT_MAX_DIMENSION,
+  );
   const canvas = drawToCanvas(image, width, height);
   const targetMimeType = getTargetMimeType(effectiveMimeType);
 
-  const qualityCandidates = [0.82, 0.74, 0.66, 0.58];
-  let best = inputDataURL;
-
-  for (const quality of qualityCandidates) {
-    const next = canvas.toDataURL(targetMimeType, quality);
-    if (next.length < best.length) {
-      best = next;
+  const maxDataUrlLength = Math.floor(
+    inputDataURL.length * DEFAULT_MIN_IMPROVEMENT_RATIO,
+  );
+  try {
+    for (const quality of [0.82, 0.74, 0.66, 0.58]) {
+      const blob = await encodeImage(canvas, targetMimeType, quality);
+      if (!blob?.size || !canCompressMimeType(blob.type)) break;
+      const dataUrlLength =
+        `data:${blob.type};base64,`.length + Math.ceil(blob.size / 3) * 4;
+      if (dataUrlLength <= maxDataUrlLength) {
+        return {
+          dataURL: await blobToDataUrl(blob),
+          mimeType: blob.type,
+          width,
+          height,
+          changed: true,
+        };
+      }
+      // Unsupported encoders fall back to PNG, which ignores quality.
+      if (blob.type !== targetMimeType) break;
     }
-  }
-
-  const improvedEnough = best.length <= Math.floor(inputDataURL.length * minImprovementRatio);
-  if (!improvedEnough) {
-    return {
-      dataURL: inputDataURL,
-      mimeType: effectiveMimeType,
-      width: baseWidth,
-      height: baseHeight,
-      changed: false,
-    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 
   return {
-    dataURL: best,
-    mimeType: targetMimeType,
-    width,
-    height,
-    changed: true,
+    dataURL: inputDataURL,
+    mimeType: effectiveMimeType,
+    width: baseWidth,
+    height: baseHeight,
+    changed: false,
   };
 };
 
-export const compressDroppedImagePayload = async (args: {
+export const compressDroppedImagePayload = async ({
+  dataURL,
+  mimeType,
+}: {
   dataURL: string;
   mimeType: string;
-}) => maybeCompressDataUrl(args.dataURL, args.mimeType);
+}): Promise<CompressionResult> =>
+  readImageCompressionEnabled()
+    ? maybeCompressDataUrl(
+        dataURL,
+        mimeType,
+        readImageCompressionThresholdMb() * 1024 * 1024,
+      )
+    : { dataURL, mimeType, width: 0, height: 0, changed: false };
+
+// Autosave and per-file uploads read the same live file records. Share the
+// in-flight result and retain it while the editor holds the original record.
+let compressionMemo = new WeakMap<
+  ExcalidrawFileRecord,
+  {
+    dataURL: string;
+    mimeType: string;
+    result: Promise<CompressionResult | null>;
+  }
+>();
+let memoSettings = "";
+
+export const resetImageCompressionMemo = (): void => {
+  compressionMemo = new WeakMap();
+};
 
 export const compressExcalidrawFiles = async (
-  files: Record<string, ExcalidrawFileRecord>
+  files: Record<string, ExcalidrawFileRecord>,
 ): Promise<{
   files: Record<string, ExcalidrawFileRecord>;
   changed: boolean;
   changedIds: string[];
 }> => {
-  const entries = Object.entries(files || {});
-  if (entries.length === 0) {
+  const enabled = readImageCompressionEnabled();
+  const thresholdMb = readImageCompressionThresholdMb();
+  const settings = `${enabled}:${thresholdMb}`;
+  if (settings !== memoSettings) {
+    resetImageCompressionMemo();
+    memoSettings = settings;
+  }
+  if (!files || !enabled) {
     return { files, changed: false, changedIds: [] };
   }
 
-  let changed = false;
+  const memo = compressionMemo;
   const changedIds: string[] = [];
-  const next: Record<string, ExcalidrawFileRecord> = { ...files };
+  let next = files;
 
-  for (const [id, fileRecord] of entries) {
+  for (const [id, fileRecord] of Object.entries(files)) {
     const dataURL = fileRecord?.dataURL;
     const mimeType =
-      (typeof fileRecord?.mimeType === "string" ? fileRecord.mimeType : getMimeTypeFromDataUrl(String(dataURL || ""))) ||
-      "";
+      (typeof fileRecord?.mimeType === "string"
+        ? fileRecord.mimeType
+        : getMimeTypeFromDataUrl(String(dataURL || ""))) || "";
 
-    if (!isDataImageUrl(dataURL) || !canCompressMimeType(mimeType.toLowerCase())) {
+    if (
+      !isDataImageUrl(dataURL) ||
+      !canCompressMimeType(mimeType.toLowerCase())
+    ) {
       continue;
     }
 
-    try {
-      const compressed = await maybeCompressDataUrl(dataURL, mimeType);
-      if (!compressed.changed) continue;
-
-      changed = true;
-      changedIds.push(id);
-      next[id] = {
-        ...fileRecord,
-        dataURL: compressed.dataURL,
-        mimeType: compressed.mimeType,
-      };
-    } catch {
-      // Keep original image data on compression failure.
+    let entry = memo.get(fileRecord);
+    if (!entry || entry.dataURL !== dataURL || entry.mimeType !== mimeType) {
+      const result = maybeCompressDataUrl(
+        dataURL,
+        mimeType,
+        thresholdMb * 1024 * 1024,
+      ).catch(() => null);
+      entry = { dataURL, mimeType, result };
+      memo.set(fileRecord, entry);
     }
+    const compressed = await entry.result;
+    if (!compressed?.changed || fileRecord.dataURL !== dataURL) continue;
+    if (next === files) next = { ...files };
+    changedIds.push(id);
+    const compressedFile = {
+      ...fileRecord,
+      dataURL: compressed.dataURL,
+      mimeType: compressed.mimeType,
+    };
+    next[id] = compressedFile;
+    memo.set(compressedFile, {
+      dataURL: compressed.dataURL,
+      mimeType: compressed.mimeType,
+      result: Promise.resolve(null),
+    });
   }
 
   return {
-    files: changed ? next : files,
-    changed,
+    files: next,
+    changed: changedIds.length > 0,
     changedIds,
   };
 };

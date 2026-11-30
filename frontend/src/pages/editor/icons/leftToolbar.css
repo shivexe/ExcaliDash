@@ -1,0 +1,128 @@
+/* desktop only: excalidraw's tool bar as a left column; mobile keeps its own bar */
+
+/* between the main menu button and the zoom footer; flex not transform, so the fixed hint below is not trapped */
+.editor-left-toolbar .excalidraw:not(.excalidraw--mobile) .shapes-section {
+  position: fixed;
+  left: 1rem;
+  top: calc(var(--editor-top-offset, 0px) + 4.5rem);
+  bottom: 4.5rem;
+  align-items: center;
+}
+
+.editor-left-toolbar
+  .excalidraw:not(.excalidraw--mobile)
+  .App-toolbar
+  .Stack_horizontal {
+  grid-auto-flow: row;
+  grid-template-rows: none;
+  grid-auto-rows: min-content;
+  justify-items: center;
+}
+
+.editor-left-toolbar
+  .excalidraw:not(.excalidraw--mobile)
+  .App-menu_top
+  .layer-ui__wrapper__top-right {
+  grid-column: 3;
+}
+
+.editor-left-toolbar
+  .excalidraw:not(.excalidraw--mobile)
+  .App-toolbar__divider {
+  width: 1.5rem;
+  height: 1px;
+  margin: 0.25rem 0;
+}
+
+.editor-left-toolbar
+  .excalidraw:not(.excalidraw--mobile)
+  .App-toolbar
+  .HintViewer {
+  position: fixed;
+  left: 50%;
+  top: auto;
+  bottom: 1.5rem;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 40rem;
+  margin-top: 0;
+}
+
+.editor-left-toolbar
+  .excalidraw:not(.excalidraw--mobile)
+  .App-toolbar__extra-tools-dropdown {
+  left: calc(100% + 0.5rem);
+  right: auto;
+  top: auto;
+  bottom: 0;
+  margin-top: 0;
+}
+
+.editor-left-toolbar
+  .excalidraw:not(.excalidraw--mobile)
+  .selected-shape-actions {
+  margin-left: 4.25rem;
+}
+
+@media (max-height: 820px) {
+  .editor-left-toolbar
+    .excalidraw:not(.excalidraw--mobile)
+    .App-toolbar-container
+    .ToolIcon__icon {
+    width: 1.75rem;
+    height: 1.75rem;
+  }
+
+  .editor-left-toolbar
+    .excalidraw:not(.excalidraw--mobile)
+    .App-toolbar
+    .ToolIcon__keybinding {
+    display: none;
+  }
+
+  .editor-left-toolbar
+    .excalidraw:not(.excalidraw--mobile)
+    .App-toolbar__divider {
+    margin: 0.125rem 0;
+  }
+}
+
+@media (max-height: 680px) {
+  .editor-left-toolbar
+    .excalidraw:not(.excalidraw--mobile)
+    .App-toolbar-container
+    .ToolIcon__icon {
+    width: 1.625rem;
+    height: 1.625rem;
+  }
+}
+
+.editor-left-toolbar .excalidraw .excalidash-icon-trigger {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--icon-fill-color);
+  cursor: pointer;
+}
+
+.editor-left-toolbar .excalidraw .excalidash-icon-trigger .ToolIcon__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--border-radius-lg);
+}
+
+.editor-left-toolbar
+  .excalidraw
+  .excalidash-icon-trigger:hover
+  .ToolIcon__icon {
+  background-color: var(--button-hover-bg);
+}
+
+.editor-left-toolbar
+  .excalidraw
+  .excalidash-icon-trigger[aria-expanded="true"]
+  .ToolIcon__icon {
+  background-color: var(--color-primary-light);
+  color: var(--color-primary);
+}

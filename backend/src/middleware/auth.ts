@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from "express";
+import { timingSafeEqual } from "crypto";
 import jwt from "jsonwebtoken";
 import { config } from "../config";
 import { PrismaClient } from "../generated/client";
@@ -9,7 +10,10 @@ import {
   REFRESH_TOKEN_COOKIE_NAME,
   readCookie,
 } from "../auth/cookies";
-
+import {
+  authenticateApiKey as authenticateApiKeyWithPrisma,
+  isApiKeyToken,
+} from "../auth/apiKeys";
 declare global {
   namespace Express {
     interface Request {
@@ -21,18 +25,14 @@ declare global {
         role: string;
         mustResetPassword?: boolean;
         impersonatorId?: string;
+        authCredentialType?: "jwt" | "apiKey" | "bootstrap";
       };
-      principal?: {
-        kind: "user";
-        userId: string;
-      };
-      authError?: {
-        code: "INVALID_ACCESS_TOKEN" | "ACCESS_TOKEN_MISSING";
-      };
+      principal?: { kind: "user"; userId: string };
+      authError?: { code: "INVALID_ACCESS_TOKEN" | "ACCESS_TOKEN_MISSING" };
+      apiKeyDrawingId?: string | null;
     }
   }
 }
-
 interface JwtPayload {
   userId: string;
   email: string;
@@ -41,10 +41,8 @@ interface JwtPayload {
   authProvider?: "local" | "oidc";
   oidcGroups?: string[];
 }
-
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((entry) => typeof entry === "string");
-
 const isJwtPayload = (decoded: unknown): decoded is JwtPayload => {
   if (typeof decoded !== "object" || decoded === null) {
     return false;
@@ -69,22 +67,28 @@ const isJwtPayload = (decoded: unknown): decoded is JwtPayload => {
     oidcGroupsOk
   );
 };
+// constant-time so the token cannot be guessed byte by byte
+const tokensMatch = (presented: string, expected: string): boolean => {
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
 
-const extractToken = (req: Request): string | null => {
+const extractToken = (
+  req: Request,
+): { token: string; source: "bearer" | "cookie" } | null => {
   const authHeader = req.headers.authorization;
   if (authHeader && typeof authHeader === "string") {
     const parts = authHeader.split(" ");
     if (parts.length === 2 && parts[0] === "Bearer") {
-      return parts[1] || null;
+      return parts[1] ? { token: parts[1], source: "bearer" } : null;
     }
   }
-
-  return readCookie(req, ACCESS_TOKEN_COOKIE_NAME);
+  const cookieToken = readCookie(req, ACCESS_TOKEN_COOKIE_NAME);
+  return cookieToken ? { token: cookieToken, source: "cookie" } : null;
 };
-
 const hasRefreshTokenCookie = (req: Request): boolean =>
   readCookie(req, REFRESH_TOKEN_COOKIE_NAME) !== null;
-
 const verifyToken = (token: string): JwtPayload | null => {
   try {
     const decoded = jwt.verify(token, config.jwtSecret);
@@ -92,41 +96,96 @@ const verifyToken = (token: string): JwtPayload | null => {
       return null;
     }
     if (decoded.type !== "access") {
-      return null; // Only accept access tokens in middleware
+      return null;
     }
     return decoded;
   } catch {
     return null;
   }
 };
-
 const normalizeRequestPath = (req: Request): string => {
   const raw = (req.originalUrl || req.url || "").split("?")[0] || "";
   return raw.replace(/^\/api(?=\/)/, "");
 };
-
 const isAllowedWhileMustResetPassword = (req: Request): boolean => {
   const path = normalizeRequestPath(req);
-
   if (req.method === "GET" && path === "/auth/me") return true;
   if (req.method === "POST" && path === "/auth/change-password") return true;
   if (req.method === "POST" && path === "/auth/must-reset-password")
     return true;
-
   return false;
 };
+const getApiKeyRouteResource = (
+  req: Request,
+): "drawings" | "collections" | null => {
+  const path = normalizeRequestPath(req);
+  const segments = path.split("/").filter(Boolean);
+  const method = req.method;
+  if (segments[0] === "drawings") {
+    if (segments.length === 1 && ["GET", "HEAD", "POST"].includes(method)) {
+      return "drawings";
+    }
+    if (
+      segments.length === 2 &&
+      segments[1] !== "shared" &&
+      ["GET", "HEAD", "PUT", "DELETE"].includes(method)
+    ) {
+      return "drawings";
+    }
+    return null;
+  }
+  if (segments[0] === "collections") {
+    if (segments.length === 1 && ["GET", "HEAD", "POST"].includes(method)) {
+      return "collections";
+    }
+    if (segments.length === 2 && ["PUT", "DELETE"].includes(method)) {
+      return "collections";
+    }
+    return null;
+  }
+  return null;
+};
+const getRequiredApiKeyScope = (req: Request): string | null => {
+  const resource = getApiKeyRouteResource(req);
+  if (!resource) return null;
+  const access =
+    req.method === "GET" || req.method === "HEAD" ? "read" : "write";
+  return `${resource}:${access}`;
+};
 
+const authorizeApiKeyRequest = (
+  req: Request,
+  res: Response,
+  scopes: string[],
+  apiKeyDrawingId: string | null | undefined,
+): boolean => {
+  // Legacy drawing-scoped keys must never gain account-wide access.
+  if (apiKeyDrawingId) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Drawing-scoped tokens are not supported in this release",
+    });
+    return false;
+  }
+  const requiredScope = getRequiredApiKeyScope(req);
+  if (requiredScope && scopes.includes(requiredScope)) {
+    return true;
+  }
+  res.status(403).json({
+    error: "Forbidden",
+    message: "API key is not authorized for this route",
+  });
+  return false;
+};
 export type AuthMiddlewareDeps = {
   prisma: PrismaClient;
   authModeService: AuthModeService;
 };
-
 export const createAuthMiddleware = ({
   prisma,
   authModeService,
 }: AuthMiddlewareDeps) => {
   const configuredOidcAdminGroups = new Set(config.oidc.adminGroups);
-
   const normalizeGroups = (groups: string[] | undefined): string[] =>
     Array.from(
       new Set(
@@ -135,30 +194,35 @@ export const createAuthMiddleware = ({
           .filter((group) => group.length > 0),
       ),
     );
-
+  const findActiveUser = (userId: string) =>
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        username: true,
+        email: true,
+        name: true,
+        role: true,
+        mustResetPassword: true,
+        isActive: true,
+      },
+    });
+  const authenticateApiKey = (token: string) =>
+    authenticateApiKeyWithPrisma(prisma, token);
   const shouldReconcileOidcRole = async (
     payload: JwtPayload,
     userId: string,
   ): Promise<boolean> => {
     if (configuredOidcAdminGroups.size === 0) return false;
     if (payload.impersonatorId) return false;
-
     if (payload.authProvider === "oidc") return true;
     if (payload.authProvider === "local") return false;
-
-    // Backward compatibility for sessions issued before authProvider was encoded.
     const linkedOidcIdentity = await prisma.authIdentity.findUnique({
-      where: {
-        provider_userId: {
-          provider: "oidc",
-          userId,
-        },
-      },
+      where: { provider_userId: { provider: "oidc", userId } },
       select: { id: true },
     });
     return Boolean(linkedOidcIdentity);
   };
-
   const reconcileRoleFromOidcGroups = async (
     payload: JwtPayload,
     user: {
@@ -171,11 +235,9 @@ export const createAuthMiddleware = ({
       isActive: boolean;
     },
   ) => {
-    // Enforce IdP-driven admin authorization on every authenticated request.
     if (!(await shouldReconcileOidcRole(payload, user.id))) {
       return user;
     }
-
     const oidcGroups = normalizeGroups(payload.oidcGroups);
     const shouldBeAdmin = oidcGroups.some((group) =>
       configuredOidcAdminGroups.has(group),
@@ -184,7 +246,6 @@ export const createAuthMiddleware = ({
     if (user.role === expectedRole) {
       return user;
     }
-
     return prisma.user.update({
       where: { id: user.id },
       data: { role: expectedRole },
@@ -199,7 +260,6 @@ export const createAuthMiddleware = ({
       },
     });
   };
-
   const requireAuth = async (
     req: Request,
     res: Response,
@@ -210,10 +270,16 @@ export const createAuthMiddleware = ({
       // bypasses JWT auth and acts as the admin user. Used by the Excalidraw MCP
       // server so AI-generated drawings land in the admin's gallery.
       const apiToken = process.env.MCP_API_TOKEN;
-      if (apiToken && extractToken(req) === apiToken) {
+      const presented = extractToken(req);
+      if (
+        apiToken &&
+        presented?.source === "bearer" &&
+        tokensMatch(presented.token, apiToken)
+      ) {
         const adminUser =
-          (await prisma.user.findFirst({ where: { isActive: true, role: "ADMIN" } })) ??
-          (await prisma.user.findFirst({ where: { isActive: true } }));
+          (await prisma.user.findFirst({
+            where: { isActive: true, role: "ADMIN" },
+          })) ?? (await prisma.user.findFirst({ where: { isActive: true } }));
         if (adminUser) {
           req.user = {
             id: adminUser.id,
@@ -237,7 +303,9 @@ export const createAuthMiddleware = ({
           name: user.name,
           role: user.role,
           mustResetPassword: user.mustResetPassword,
+          authCredentialType: "bootstrap",
         };
+        req.principal = { kind: "user", userId: user.id };
         return next();
       }
     } catch (error) {
@@ -248,41 +316,66 @@ export const createAuthMiddleware = ({
       });
       return;
     }
-
-    const token = extractToken(req);
-
-    if (!token) {
+    const extracted = extractToken(req);
+    if (!extracted) {
       res.status(401).json({
         error: "Unauthorized",
         message: "Authentication token required",
       });
       return;
     }
-
-    const payload = verifyToken(token);
-
-    if (!payload) {
-      res.status(401).json({
-        error: "Unauthorized",
-        message: "Invalid or expired token",
-      });
+    if (extracted.source === "bearer" && isApiKeyToken(extracted.token)) {
+      try {
+        const result = await authenticateApiKey(extracted.token);
+        if (!result) {
+          res.status(401).json({
+            error: "Unauthorized",
+            message: "Invalid or revoked API key",
+          });
+          return;
+        }
+        const { user, scopes, drawingId: apiKeyDrawingId } = result;
+        if (!authorizeApiKeyRequest(req, res, scopes, apiKeyDrawingId)) {
+          return;
+        }
+        req.apiKeyDrawingId = apiKeyDrawingId;
+        if (user.mustResetPassword && !isAllowedWhileMustResetPassword(req)) {
+          res.status(403).json({
+            error: "Forbidden",
+            code: "MUST_RESET_PASSWORD",
+            message: "You must reset your password before using the app",
+          });
+          return;
+        }
+        req.user = {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          mustResetPassword: user.mustResetPassword,
+          authCredentialType: "apiKey",
+        };
+        req.principal = { kind: "user", userId: user.id };
+        next();
+      } catch (error) {
+        console.error("Error verifying API key:", error);
+        res.status(500).json({
+          error: "Internal server error",
+          message: "Failed to verify API key",
+        });
+      }
       return;
     }
-
+    const payload = verifyToken(extracted.token);
+    if (!payload) {
+      res
+        .status(401)
+        .json({ error: "Unauthorized", message: "Invalid or expired token" });
+      return;
+    }
     try {
-      const user = await prisma.user.findUnique({
-        where: { id: payload.userId },
-        select: {
-          id: true,
-          username: true,
-          email: true,
-          name: true,
-          role: true,
-          mustResetPassword: true,
-          isActive: true,
-        },
-      });
-
+      const user = await findActiveUser(payload.userId);
       if (!user || !user.isActive) {
         res.status(401).json({
           error: "Unauthorized",
@@ -290,9 +383,7 @@ export const createAuthMiddleware = ({
         });
         return;
       }
-
       const resolvedUser = await reconcileRoleFromOidcGroups(payload, user);
-
       if (
         resolvedUser.mustResetPassword &&
         !isAllowedWhileMustResetPassword(req)
@@ -304,7 +395,6 @@ export const createAuthMiddleware = ({
         });
         return;
       }
-
       req.user = {
         id: resolvedUser.id,
         username: resolvedUser.username,
@@ -313,8 +403,9 @@ export const createAuthMiddleware = ({
         role: resolvedUser.role,
         mustResetPassword: resolvedUser.mustResetPassword,
         impersonatorId: payload.impersonatorId,
+        authCredentialType: "jwt",
       };
-
+      req.principal = { kind: "user", userId: resolvedUser.id };
       next();
     } catch (error) {
       console.error("Error verifying user:", error);
@@ -324,7 +415,6 @@ export const createAuthMiddleware = ({
       });
     }
   };
-
   const optionalAuth = async (
     req: Request,
     res: Response,
@@ -333,8 +423,6 @@ export const createAuthMiddleware = ({
     try {
       const authEnabled = await authModeService.getAuthEnabled();
       if (!authEnabled) {
-        // Keep optionalAuth behavior consistent with requireAuth when auth is disabled:
-        // attach the bootstrap acting user so downstream routes can authorize ownership correctly.
         const user = await authModeService.getBootstrapActingUser();
         req.user = {
           id: user.id,
@@ -343,45 +431,64 @@ export const createAuthMiddleware = ({
           name: user.name,
           role: user.role,
           mustResetPassword: user.mustResetPassword,
+          authCredentialType: "bootstrap",
         };
+        req.principal = { kind: "user", userId: user.id };
         return next();
       }
     } catch (error) {
       console.error("Error reading auth mode:", error);
       return next();
     }
-
-    const token = extractToken(req);
-
-    if (!token) {
+    const extracted = extractToken(req);
+    if (!extracted) {
       if (hasRefreshTokenCookie(req)) {
         req.authError = { code: "ACCESS_TOKEN_MISSING" };
         return next();
       }
       return next();
     }
-
-    const payload = verifyToken(token);
-
+    if (extracted.source === "bearer" && isApiKeyToken(extracted.token)) {
+      try {
+        const result = await authenticateApiKey(extracted.token);
+        if (result) {
+          // Reject legacy drawing-scoped tokens rather than attach them.
+          if (result.drawingId) {
+            req.authError = { code: "INVALID_ACCESS_TOKEN" };
+            return next();
+          }
+          const requiredScope = getRequiredApiKeyScope(req);
+          if (!requiredScope || !result.scopes.includes(requiredScope)) {
+            req.authError = { code: "INVALID_ACCESS_TOKEN" };
+            return next();
+          }
+          const { user } = result;
+          req.user = {
+            id: user.id,
+            username: user.username,
+            email: user.email,
+            name: user.name,
+            role: user.role,
+            mustResetPassword: user.mustResetPassword,
+            authCredentialType: "apiKey",
+          };
+          req.principal = { kind: "user", userId: user.id };
+        } else {
+          req.authError = { code: "INVALID_ACCESS_TOKEN" };
+        }
+      } catch (error) {
+        console.error("Error in optional API key auth:", error);
+        req.authError = { code: "INVALID_ACCESS_TOKEN" };
+      }
+      return next();
+    }
+    const payload = verifyToken(extracted.token);
     if (!payload) {
       req.authError = { code: "INVALID_ACCESS_TOKEN" };
       return next();
     }
-
     try {
-      const user = await prisma.user.findUnique({
-        where: { id: payload.userId },
-        select: {
-          id: true,
-          username: true,
-          email: true,
-          name: true,
-          role: true,
-          mustResetPassword: true,
-          isActive: true,
-        },
-      });
-
+      const user = await findActiveUser(payload.userId);
       if (user && user.isActive) {
         req.user = {
           id: user.id,
@@ -391,27 +498,22 @@ export const createAuthMiddleware = ({
           role: user.role,
           mustResetPassword: user.mustResetPassword,
           impersonatorId: payload.impersonatorId,
+          authCredentialType: "jwt",
         };
+        req.principal = { kind: "user", userId: user.id };
       }
     } catch (error) {
       console.error("Error in optional auth:", error);
     }
-
     next();
   };
-
-  return {
-    requireAuth,
-    optionalAuth,
-  };
+  return { requireAuth, optionalAuth };
 };
-
 const defaultAuthModeService = createAuthModeService(defaultPrisma);
 const defaultAuthMiddleware = createAuthMiddleware({
   prisma: defaultPrisma,
   authModeService: defaultAuthModeService,
 });
-
 export const authModeService = defaultAuthModeService;
 export const requireAuth = defaultAuthMiddleware.requireAuth;
 export const optionalAuth = defaultAuthMiddleware.optionalAuth;
